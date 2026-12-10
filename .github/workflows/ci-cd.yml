@@ -2,9 +2,9 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [dev, master, production]
+    branches: [dev, master, prod]
   pull_request:
-    branches: [dev, master, production]
+    branches: [dev, master, prod]
 
 jobs:
   ci-check:
@@ -28,9 +28,9 @@ jobs:
     steps:
       - run: echo "Deploying Master/Staging environment..."
 
-  deploy-production:
+  deploy-prod:
     needs: ci-check
-    if: github.ref == 'refs/heads/production' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/prod' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - run: echo "Deploying Production environment..."
+      - run: echo "Deploying prod environment..."
