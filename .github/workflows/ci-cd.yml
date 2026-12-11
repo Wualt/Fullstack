@@ -1,36 +1,451 @@
-name: CI/CD Pipeline
+name: Fullstack CI/CD
 
 on:
   push:
     branches: [dev, master, prod]
   pull_request:
     branches: [dev, master, prod]
+  workflow_dispatch:
+    inputs:
+      deploy_all:
+        description: "Build and deploy every component, even if unchanged"
+        type: boolean
+        default: false
+
+concurrency:
+  group: fullstack-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  NODE_VERSION: "22"
+  PYTHON_VERSION: "3.12"
 
 jobs:
-  ci-check:
+  changes:
     runs-on: ubuntu-latest
+    outputs:
+      frontend:    ${{ steps.filter.outputs.frontend == 'true'   || steps.filter.outputs.workflow == 'true' || github.event.inputs.deploy_all == 'true' }}
+      mobile:      ${{ steps.filter.outputs.mobile == 'true'     || steps.filter.outputs.workflow == 'true' || github.event.inputs.deploy_all == 'true' }}
+      backend:     ${{ steps.filter.outputs.backend == 'true'    || steps.filter.outputs.workflow == 'true' || github.event.inputs.deploy_all == 'true' }}
+      ai_service:  ${{ steps.filter.outputs.ai_service == 'true' || steps.filter.outputs.workflow == 'true' || github.event.inputs.deploy_all == 'true' }}
+      environment: ${{ steps.env.outputs.environment }}
+      deploy:      ${{ steps.env.outputs.deploy }}
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Build
-        run: echo "CI check passed on branch: ${{ github.ref_name }}"
 
-  deploy-dev:
-    needs: ci-check
-    if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Deploying Dev environment..."
+      - id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            frontend:
+              - 'frontend/**'
+            mobile:
+              - 'mobile/**'
+            backend:
+              - 'backend/**'
+            ai_service:
+              - 'ai-service/**'
+            workflow:
+              - '.github/workflows/ci-cd.yml'
 
-  deploy-master:
-    needs: ci-check
-    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Deploying Master/Staging environment..."
+      - id: env
+        run: |
+          case "$GITHUB_REF_NAME" in
+            dev)  ENV=dev ;;
+            prod) ENV=prod ;;
+            *)    ENV=none ;;
+          esac
+          DEPLOY=false
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$ENV" != "none" ]]; then DEPLOY=true; fi
+          echo "environment=$ENV" >> "$GITHUB_OUTPUT"
+          echo "deploy=$DEPLOY"   >> "$GITHUB_OUTPUT"
 
-  deploy-prod:
-    needs: ci-check
-    if: github.ref == 'refs/heads/prod' && github.event_name == 'push'
+  frontend-ci:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
     steps:
-      - run: echo "Deploying prod environment..."
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint --if-present
+      - run: npm test --if-present
+        env:
+          CI: true
+      - run: npm run build
+
+  frontend-deploy:
+    needs: [changes, frontend-ci]
+    if: needs.changes.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.changes.outputs.environment }}
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      BUCKET: ${{ vars.FRONTEND_S3_BUCKET }}
+      DISTRIBUTION_ID: ${{ vars.FRONTEND_CLOUDFRONT_ID }}
+      BUILD_DIR: ${{ vars.FRONTEND_BUILD_DIR || 'dist' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+
+      - name: Write environment-specific .env
+        if: vars.FRONTEND_ENV_FILE != ''
+        env:
+          FRONTEND_ENV_FILE: ${{ vars.FRONTEND_ENV_FILE }}
+        run: printf '%s\n' "$FRONTEND_ENV_FILE" > .env.production.local
+
+      - run: npm run build
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload to S3
+        run: |
+          test -d "$BUILD_DIR" || { echo "::error::Build folder '$BUILD_DIR' not found"; exit 1; }
+          aws s3 sync "$BUILD_DIR" "s3://$BUCKET" --delete \
+            --exclude "*.html" \
+            --cache-control "public,max-age=31536000,immutable"
+          aws s3 sync "$BUILD_DIR" "s3://$BUCKET" --delete \
+            --exclude "*" --include "*.html" \
+            --cache-control "no-cache,no-store,must-revalidate"
+
+      - name: Invalidate CloudFront
+        if: env.DISTRIBUTION_ID != ''
+        run: aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
+
+  backend-ci:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: wualt_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/wualt_test
+      SECRET_KEY: ci-only-insecure-key
+      DEBUG: "False"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
+          pip install ruff
+      - name: Lint (syntax errors and undefined names only)
+        run: ruff check . --select E9,F63,F7,F82
+      - name: Django system check
+        run: python manage.py check
+      - name: Fail if model changes have no migration
+        run: python manage.py makemigrations --check --dry-run
+      - name: Apply migrations to a fresh database
+        run: python manage.py migrate --noinput
+      - name: Tests
+        run: python manage.py test --noinput
+
+  backend-deploy:
+    needs: [changes, backend-ci]
+    if: needs.changes.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.changes.outputs.environment }}
+    env:
+      ECR_REPOSITORY:  ${{ vars.BACKEND_ECR_REPOSITORY }}
+      ECS_CLUSTER:     ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE:     ${{ vars.BACKEND_ECS_SERVICE }}
+      TASK_FAMILY:     ${{ vars.BACKEND_TASK_FAMILY }}
+      CONTAINER_NAME:  ${{ vars.BACKEND_CONTAINER_NAME }}
+      SUBNETS:         ${{ vars.ECS_PRIVATE_SUBNETS }}
+      SECURITY_GROUPS: ${{ vars.BACKEND_SECURITY_GROUPS }}
+      IMAGE_TAG: ${{ needs.changes.outputs.environment }}-${{ github.sha }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          push: true
+          provenance: false
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Register new task definition
+        id: taskdef
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+        run: |
+          aws ecs describe-task-definition --task-definition "$TASK_FAMILY" \
+            --query taskDefinition --output json > current.json
+          jq --arg IMG "$IMAGE" --arg NAME "$CONTAINER_NAME" '
+            if any(.containerDefinitions[]; .name == $NAME) then . else error("Container \($NAME) not found in task definition") end
+            | .containerDefinitions |= map(if .name == $NAME then .image = $IMG else . end)
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .deregisteredAt)
+          ' current.json > new.json
+          ARN=$(aws ecs register-task-definition --cli-input-json file://new.json \
+            --query taskDefinition.taskDefinitionArn --output text)
+          echo "arn=$ARN" >> "$GITHUB_OUTPUT"
+
+      - name: Run Django migrations (one-off ECS task)
+        env:
+          TASK_DEF_ARN: ${{ steps.taskdef.outputs.arn }}
+        run: |
+          OVERRIDES=$(jq -n --arg NAME "$CONTAINER_NAME" \
+            '{containerOverrides:[{name:$NAME,command:["python","manage.py","migrate","--noinput"]}]}')
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$ECS_CLUSTER" \
+            --task-definition "$TASK_DEF_ARN" \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUPS],assignPublicIp=DISABLED}" \
+            --overrides "$OVERRIDES" \
+            --started-by "gha-${GITHUB_RUN_ID}" \
+            --query 'tasks[0].taskArn' --output text)
+          if [[ -z "$TASK_ARN" || "$TASK_ARN" == "None" ]]; then
+            echo "::error::Could not start migration task"; exit 1
+          fi
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN"
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" \
+            --query "tasks[0].containers[?name=='$CONTAINER_NAME'].exitCode | [0]" --output text)
+          if [[ "$EXIT_CODE" != "0" ]]; then
+            aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" \
+              --query 'tasks[0].{stoppedReason:stoppedReason,containers:containers[].{name:name,reason:reason}}'
+            echo "::error::Migrations failed — service NOT updated. Check the task's CloudWatch logs."
+            exit 1
+          fi
+
+      - name: Deploy new version to ECS service
+        env:
+          TASK_DEF_ARN: ${{ steps.taskdef.outputs.arn }}
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
+            --task-definition "$TASK_DEF_ARN" > /dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+
+  ai-service-ci:
+    needs: changes
+    if: needs.changes.outputs.ai_service == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ai-service/requirements*.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
+          pip install ruff pytest httpx
+      - name: Lint (syntax errors and undefined names only)
+        run: ruff check . --select E9,F63,F7,F82
+      - name: Tests
+        run: |
+          set +e
+          pytest -q
+          code=$?
+          if [ $code -eq 5 ]; then echo "::warning::No tests found in ai-service"; exit 0; fi
+          exit $code
+
+  ai-service-deploy:
+    needs: [changes, ai-service-ci]
+    if: needs.changes.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.changes.outputs.environment }}
+    env:
+      ECR_REPOSITORY: ${{ vars.AI_ECR_REPOSITORY }}
+      ECS_CLUSTER:    ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE:    ${{ vars.AI_ECS_SERVICE }}
+      TASK_FAMILY:    ${{ vars.AI_TASK_FAMILY }}
+      CONTAINER_NAME: ${{ vars.AI_CONTAINER_NAME }}
+      IMAGE_TAG: ${{ needs.changes.outputs.environment }}-${{ github.sha }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ai-service
+          push: true
+          provenance: false
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=ai-service
+          cache-to: type=gha,mode=max,scope=ai-service
+
+      - name: Register new task definition
+        id: taskdef
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+        run: |
+          aws ecs describe-task-definition --task-definition "$TASK_FAMILY" \
+            --query taskDefinition --output json > current.json
+          jq --arg IMG "$IMAGE" --arg NAME "$CONTAINER_NAME" '
+            if any(.containerDefinitions[]; .name == $NAME) then . else error("Container \($NAME) not found in task definition") end
+            | .containerDefinitions |= map(if .name == $NAME then .image = $IMG else . end)
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .deregisteredAt)
+          ' current.json > new.json
+          ARN=$(aws ecs register-task-definition --cli-input-json file://new.json \
+            --query taskDefinition.taskDefinitionArn --output text)
+          echo "arn=$ARN" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy new version to ECS service
+        env:
+          TASK_DEF_ARN: ${{ steps.taskdef.outputs.arn }}
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
+            --task-definition "$TASK_DEF_ARN" > /dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+
+  mobile-ci:
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npm run lint --if-present
+      - run: npm test --if-present
+        env:
+          CI: true
+
+  mobile-android-release:
+    needs: [changes, mobile-ci]
+    if: needs.changes.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.changes.outputs.environment }}
+    env:
+      ENVIRONMENT: ${{ needs.changes.outputs.environment }}
+      MOBILE_BUILDS_BUCKET: ${{ vars.MOBILE_BUILDS_BUCKET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Install JS dependencies
+        working-directory: mobile
+        run: npm ci
+
+      - name: Restore release keystore
+        working-directory: mobile
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::Secret ANDROID_KEYSTORE_BASE64 is not set for this environment"; exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+
+      - name: Build release AAB
+        working-directory: mobile/android
+        env:
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew bundleRelease --no-daemon \
+            -PMYAPP_UPLOAD_STORE_FILE=release.keystore \
+            -PMYAPP_UPLOAD_KEY_ALIAS="$KEY_ALIAS" \
+            -PMYAPP_UPLOAD_STORE_PASSWORD="$STORE_PASSWORD" \
+            -PMYAPP_UPLOAD_KEY_PASSWORD="$KEY_PASSWORD"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ env.ENVIRONMENT }}-${{ github.sha }}
+          path: mobile/android/app/build/outputs/bundle/release/*.aab
+          retention-days: 30
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: env.MOBILE_BUILDS_BUCKET != ''
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Archive AAB to S3
+        if: env.MOBILE_BUILDS_BUCKET != ''
+        run: |
+          aws s3 cp mobile/android/app/build/outputs/bundle/release/ \
+            "s3://$MOBILE_BUILDS_BUCKET/android/$ENVIRONMENT/$GITHUB_SHA/" --recursive --exclude "*" --include "*.aab"
