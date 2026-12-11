@@ -99,6 +99,7 @@ jobs:
       BUCKET: ${{ vars.FRONTEND_S3_BUCKET }}
       DISTRIBUTION_ID: ${{ vars.FRONTEND_CLOUDFRONT_ID }}
       BUILD_DIR: ${{ vars.FRONTEND_BUILD_DIR || 'dist' }}
+      ASSETS_DIR: ${{ vars.FRONTEND_ASSETS_DIR || 'assets' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -121,19 +122,31 @@ jobs:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Upload to S3
+      - name: Upload hashed files (cached for 1 year)
         run: |
           test -d "$BUILD_DIR" || { echo "::error::Build folder '$BUILD_DIR' not found"; exit 1; }
-          aws s3 sync "$BUILD_DIR" "s3://$BUCKET" --delete \
-            --exclude "*.html" \
+          test -d "$BUILD_DIR/$ASSETS_DIR" || { echo "::error::Hashed files folder '$BUILD_DIR/$ASSETS_DIR' not found (set FRONTEND_ASSETS_DIR)"; exit 1; }
+          aws s3 cp "$BUILD_DIR/$ASSETS_DIR" "s3://$BUCKET/$ASSETS_DIR" --recursive \
             --cache-control "public,max-age=31536000,immutable"
-          aws s3 sync "$BUILD_DIR" "s3://$BUCKET" --delete \
-            --exclude "*" --include "*.html" \
-            --cache-control "no-cache,no-store,must-revalidate"
 
-      - name: Invalidate CloudFront
+      - name: Upload HTML and other files (no-cache)
+        run: |
+          aws s3 cp "$BUILD_DIR" "s3://$BUCKET" --recursive \
+            --exclude "$ASSETS_DIR/*" \
+            --cache-control "no-cache"
+
+      - name: Invalidate CloudFront and wait for it
         if: env.DISTRIBUTION_ID != ''
-        run: aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
+        run: |
+          INVALIDATION_ID=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*" \
+            --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION_ID" --id "$INVALIDATION_ID"
+
+      - name: Remove files no longer in the build (old hashed files are kept)
+        run: |
+          aws s3 sync "$BUILD_DIR" "s3://$BUCKET" --delete \
+            --exclude "$ASSETS_DIR/*" \
+            --cache-control "no-cache"
 
   backend-ci:
     needs: changes
